@@ -212,25 +212,30 @@ static ScanResult scanProcessRAM(pid_t pid, uint64_t& ramPtrBase)
 		if (info->isDiscMagicWordWiiKnown() && info->isBootCodeKnown())
 			ramPtrBase = start;
 
-		break;
+		return ScanResult::OK;
 	}
 
-	return ScanResult::OK;
+	return ScanResult::RETRY;
 }
 
 // MARK: Times conversion
 
-using Millis = uint64_t;
+struct Millis
+{
+	uint64_t val;
+
+	float time() { return val / 1000.f; }
+};
 
 constexpr size_t TimesLen = 8;
 struct Times
 {
 	float times[TimesLen];
 
-	Millis gameTime() const;
+	Millis sum() const;
 };
 
-Millis Times::gameTime() const
+Millis Times::sum() const
 {
 	size_t diffsCount = 0;
 	float diffs[TimesLen];
@@ -251,10 +256,10 @@ Millis Times::gameTime() const
 		}
 	}
 
-	Millis millis = 0;
+	Millis millis{};
 	for (size_t i = 0; i < diffsCount; i++)
 	{
-		millis += (uint64_t) (diffs[i] * 1000.f);
+		millis.val += (uint64_t) (diffs[i] * 1000.f);
 	}
 
 	return millis;
@@ -311,10 +316,14 @@ public:
 	~LiveSplit();
 
 	void alwaysPauseGameTime() const;
+	void pauseGameTime() const;
+	void unpauseGameTime() const;
 	void split() const;
 	void setGameTime(float) const;
 	std::string splitName() const;
 	int splitIndex() const;
+
+#define LIVESPLIT_FRAME_CSTR(str) str "\r\n"
 
 private:
 	void send(const char* val, size_t size) const;
@@ -403,36 +412,62 @@ std::string LiveSplit::recv() const
 
 void LiveSplit::alwaysPauseGameTime() const
 {
-	send("pausegametime");
+	send(LIVESPLIT_FRAME_CSTR("alwayspausegametime"));
+}
+
+void LiveSplit::pauseGameTime() const
+{
+	send(LIVESPLIT_FRAME_CSTR("pausegametime"));
+}
+
+void LiveSplit::unpauseGameTime() const
+{
+	send(LIVESPLIT_FRAME_CSTR("unpausegametime"));
 }
 
 void LiveSplit::split() const
 {
-	send("split\r\n");
+	send(LIVESPLIT_FRAME_CSTR("split"));
 }
 
 void LiveSplit::setGameTime(float time) const
 {
 	char line[64];
 	size_t sz = sprintf(line, "setgametime %.3f\r\n", time);
-	printf("%.*s\n", sz, line);
 	send(line, sz);
-	alwaysPauseGameTime();
 }
 
 std::string LiveSplit::splitName() const
 {
-	send("getcurrentsplitname\r\n");
+	send(LIVESPLIT_FRAME_CSTR("getcurrentsplitname"));
 	return recv();
 }
 
 int LiveSplit::splitIndex() const
 {
-	send("getsplitindex\r\n");
+	send(LIVESPLIT_FRAME_CSTR("getsplitindex"));
 	return std::atoi(recv().c_str());
 }
 
 // MARK: Driver
+
+template<typename T, size_t Size>
+	requires std::copyable<T>
+		  && std::is_trivially_constructible<T>::value
+struct Ringbuf
+{
+public:
+	Ringbuf() = default;
+
+	void push(T val)
+	{ buf_[(cursor_++) % Size] = val; }
+	T back()
+	{ return buf_[(cursor_ - 1) % Size]; }
+
+private:
+	size_t cursor_ = 0;
+	std::array<T, Size> buf_;
+};
 
 struct Driver
 {
@@ -446,16 +481,23 @@ public:
 	void consume(const GameState&);
 
 private:
+	void setGameTimeForce(float time);
+	void setGameTimeCached(float time);
+
 	void correlate(const GameState&);
 
 	LiveSplit ls_;
-	Millis keptIgt_;
+
+	Millis igtOffset_;
+	Ringbuf<Millis, 64> checks_;
+	float lastReportedTime_;
+
 	GameState prev_;
 };
 
 void Driver::reset()
 {
-	keptIgt_ = 0;
+	igtOffset_ = {};
 	prev_ = {};
 }
 
@@ -465,37 +507,61 @@ void Driver::consume(const GameState& state)
 	prev_ = state;
 }
 
+void Driver::setGameTimeForce(float time)
+{
+	ls_.setGameTime(time);
+	lastReportedTime_ = time;
+}
+
+void Driver::setGameTimeCached(float time)
+{
+	if (lastReportedTime_ != time)
+		setGameTimeForce(time);
+}
+
+
 void Driver::correlate(const GameState& curr)
 {
-	uint64_t prevIgt = prev_.checkpoints.gameTime();
+	Millis prevCheck = prev_.checkpoints.sum();
+	Millis currCheck = curr .checkpoints.sum();
 
-	printf("%d %.3f %.3f\n", curr.inLevel, curr.now, curr.checkpoints.gameTime() / 1000.f);
+	checks_.push(currCheck);
+
+	bool levelSwitch              = prev_.inLevel ^ curr.inLevel;
+	bool timeAbnormalChangeChecks = prevCheck.val > currCheck.val;
+	bool timeAbnormalChangeNow    = prev_.now > curr.now;
+	if (levelSwitch || timeAbnormalChangeChecks || timeAbnormalChangeNow)
+	{
+		printf("%d now=%.3f check=%.3f checkPrev=%.3f\n", curr.inLevel, curr.now, currCheck.time(), checks_.back().time());
+	}
 
 	if (!prev_.inLevel && curr.inLevel)
 	{
-		keptIgt_ = 0;
+		if (ls_.splitIndex() < 0)
+		{
+			printf("IGT offsets is reset\n");
+			igtOffset_ = {};
+			setGameTimeForce(0);
+		}
 	}
 
 	if (prev_.inLevel && !curr.inLevel)
 	{
 		if (ls_.splitIndex() >= 0)
 		{
-			keptIgt_ += prevIgt;
-			ls_.setGameTime(keptIgt_ / 1000.f);
+			igtOffset_.val += checks_.back().val;
+			setGameTimeForce(igtOffset_.time());
 			ls_.split();
 		}
 		else
 		{
-			keptIgt_ = 0;
+			igtOffset_ = {};
 		}
 	}
 	else
 	{
-		if (!curr.now)
-			return;
-
-		if (prevIgt != curr.now)
-			ls_.setGameTime((keptIgt_ + curr.now * 1000) / 1000.f);
+		float now = curr.inLevel ? curr.now : 0;
+		setGameTimeCached(igtOffset_.time() + now);
 	}
 }
 
