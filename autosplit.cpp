@@ -312,6 +312,15 @@ static std::optional<GameState> readFrameState(uint8_t* base, pid_t pid)
 struct LiveSplit
 {
 public:
+	enum TimerPhase
+	{
+		UNKNOWN,
+		NOT_RUNNING,
+		RUNNING,
+		ENDED,
+		PAUSED,
+	};
+
 	LiveSplit();
 	~LiveSplit();
 
@@ -322,6 +331,7 @@ public:
 	void setGameTime(float) const;
 	std::string splitName() const;
 	int splitIndex() const;
+	TimerPhase currentTimerPhase() const;
 
 #define LIVESPLIT_FRAME_CSTR(str) str "\r\n"
 
@@ -449,6 +459,23 @@ int LiveSplit::splitIndex() const
 	return std::atoi(recv().c_str());
 }
 
+auto LiveSplit::currentTimerPhase() const -> TimerPhase
+{
+	send(LIVESPLIT_FRAME_CSTR("getcurrenttimerphase"));
+	auto name = recv();
+
+	if (name == "NotRunning")
+		return TimerPhase::NOT_RUNNING;
+	if (name == "Running")
+		return TimerPhase::RUNNING;
+	if (name == "Ended")
+		return TimerPhase::ENDED;
+	if (name == "Paused")
+		return TimerPhase::PAUSED;
+	
+	return TimerPhase::UNKNOWN;
+}
+
 // MARK: Driver
 
 template<typename T, size_t Size>
@@ -532,7 +559,7 @@ void Driver::correlate(const GameState& curr)
 	bool timeAbnormalChangeNow    = prev_.now > curr.now;
 	if (levelSwitch || timeAbnormalChangeChecks || timeAbnormalChangeNow)
 	{
-		printf("%d now=%.3f check=%.3f checkPrev=%.3f\n", curr.inLevel, curr.now, currCheck.time(), checks_.back().time());
+		// printf("%d now=%.3f check=%.3f checkPrev=%.3f\n", curr.inLevel, curr.now, currCheck.time(), checks_.back().time());
 	}
 
 	if (!prev_.inLevel && curr.inLevel)
@@ -549,9 +576,32 @@ void Driver::correlate(const GameState& curr)
 	{
 		if (ls_.splitIndex() >= 0)
 		{
-			igtOffset_.val += checks_.back().val;
+			Millis levelTime = checks_.back();
+
+			auto name = ls_.splitName();
+
+			{
+				uint64_t millis = levelTime.val % 1000;
+				uint64_t totalSeconds = levelTime.val / 1000;
+				uint64_t seconds = totalSeconds % 60;
+				uint64_t totalMinutes = totalSeconds / 60;
+				uint64_t minutes = totalMinutes;
+				printf("%s - %lu'%lu''%lu\n", name.c_str(), minutes, seconds, millis);
+			}
+
+			igtOffset_.val += levelTime.time();
 			setGameTimeForce(igtOffset_.time());
 			ls_.split();
+
+			if (LiveSplit::TimerPhase::ENDED == ls_.currentTimerPhase())
+			{
+				uint64_t millis = igtOffset_.val % 1000;
+				uint64_t totalSeconds = igtOffset_.val / 1000;
+				uint64_t seconds = totalSeconds % 60;
+				uint64_t totalMinutes = totalSeconds / 60;
+				uint64_t minutes = totalMinutes;
+				printf("%lu'%lu''%lu\n", minutes, seconds, millis);
+			}
 		}
 		else
 		{
