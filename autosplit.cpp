@@ -328,6 +328,8 @@ public:
 	void pauseGameTime() const;
 	void unpauseGameTime() const;
 	void split() const;
+	void reset() const;
+	void start() const;
 	void setGameTime(float) const;
 	std::string splitName() const;
 	int splitIndex() const;
@@ -403,7 +405,7 @@ std::string LiveSplit::recv() const
 	size_t readAmount = 0;
 
 	// TODO: This breaks framing because we should read literally until \r\n but it is fine as is
-	while(result.find("\r\n") != std::string::npos)
+	while(result.find("\r\n") == std::string::npos)
 	{
 		result.resize(readAmount + BufSize);
 		ssize_t amount = ::recv(fd_, result.data() + readAmount, BufSize, 0);
@@ -413,10 +415,10 @@ std::string LiveSplit::recv() const
 			exit(1);
 		}
 
-		result += amount;
+		readAmount += amount;
 	}
 
-	result.resize(readAmount);
+	result.resize(readAmount - 2 /*remove /r/n*/);
 	return result;
 }
 
@@ -440,6 +442,16 @@ void LiveSplit::split() const
 	send(LIVESPLIT_FRAME_CSTR("split"));
 }
 
+void LiveSplit::reset() const
+{
+	send(LIVESPLIT_FRAME_CSTR("reset"));
+}
+
+void LiveSplit::start() const
+{
+	send(LIVESPLIT_FRAME_CSTR("starttimer"));
+}
+
 void LiveSplit::setGameTime(float time) const
 {
 	char line[64];
@@ -456,7 +468,8 @@ std::string LiveSplit::splitName() const
 int LiveSplit::splitIndex() const
 {
 	send(LIVESPLIT_FRAME_CSTR("getsplitindex"));
-	return std::atoi(recv().c_str());
+	auto name = recv();
+	return std::atoi(name.c_str());
 }
 
 auto LiveSplit::currentTimerPhase() const -> TimerPhase
@@ -478,6 +491,24 @@ auto LiveSplit::currentTimerPhase() const -> TimerPhase
 
 // MARK: Driver
 
+struct TimeInfo
+{
+	Millis checks;
+	Millis now;
+
+	bool lookOk() const
+	{
+		const int margin = 100;
+		if (0 == checks.val || 0 == now.val)
+			return false;
+
+		if (checks.val > now.val)
+			return checks.val - now.val < margin;
+		else
+			return now.val - checks.val < margin;
+	}
+};
+
 template<typename T, size_t Size>
 	requires std::copyable<T>
 		  && std::is_trivially_constructible<T>::value
@@ -489,7 +520,7 @@ public:
 	void push(T val)
 	{ buf_[(cursor_++) % Size] = val; }
 	T back()
-	{ return buf_[(cursor_ - 1) % Size]; }
+	{ return buf_[(cursor_) % Size]; }
 
 private:
 	size_t cursor_ = 0;
@@ -516,7 +547,7 @@ private:
 	LiveSplit ls_;
 
 	Millis igtOffset_;
-	Ringbuf<Millis, 64> checks_;
+	Ringbuf<TimeInfo, 64> checks_;
 	float lastReportedTime_;
 
 	GameState prev_;
@@ -552,7 +583,8 @@ void Driver::correlate(const GameState& curr)
 	Millis prevCheck = prev_.checkpoints.sum();
 	Millis currCheck = curr .checkpoints.sum();
 
-	checks_.push(currCheck);
+	TimeInfo ti{ currCheck, Millis{ (uint64_t) (curr.now * 1000) } };
+	checks_.push(ti);
 
 	bool levelSwitch              = prev_.inLevel ^ curr.inLevel;
 	bool timeAbnormalChangeChecks = prevCheck.val > currCheck.val;
@@ -574,33 +606,48 @@ void Driver::correlate(const GameState& curr)
 
 	if (prev_.inLevel && !curr.inLevel)
 	{
-		if (ls_.splitIndex() >= 0)
+		int splitIndex = ls_.splitIndex();
+		if (splitIndex >= 0)
 		{
-			Millis levelTime = checks_.back();
+			TimeInfo levelTime = checks_.back();
 
-			auto name = ls_.splitName();
-
+			if (levelTime.lookOk())
 			{
-				uint64_t millis = levelTime.val % 1000;
-				uint64_t totalSeconds = levelTime.val / 1000;
-				uint64_t seconds = totalSeconds % 60;
-				uint64_t totalMinutes = totalSeconds / 60;
-				uint64_t minutes = totalMinutes;
-				printf("%s - %lu'%lu''%lu\n", name.c_str(), minutes, seconds, millis);
+				// printf("Time looks ok: %.3f ~ %.3f\n", levelTime.checks.time(), levelTime.now.time());
+				auto name = ls_.splitName();
+				uint64_t time = levelTime.checks.val;
+
+				{
+					uint64_t millis = time % 1000;
+					uint64_t totalSeconds = time / 1000;
+					uint64_t seconds = totalSeconds % 60;
+					uint64_t totalMinutes = totalSeconds / 60;
+					uint64_t minutes = totalMinutes;
+					printf("%s - %lu'%02lu''%03lu\n", name.c_str(), minutes, seconds, millis);
+				}
+
+				igtOffset_.val += levelTime.checks.val;
+				setGameTimeForce(igtOffset_.time());
+				ls_.split();
+
+				if (LiveSplit::TimerPhase::ENDED == ls_.currentTimerPhase())
+				{
+					uint64_t millis = igtOffset_.val % 1000;
+					uint64_t totalSeconds = igtOffset_.val / 1000;
+					uint64_t seconds = totalSeconds % 60;
+					uint64_t totalMinutes = totalSeconds / 60;
+					uint64_t minutes = totalMinutes;
+					printf("%lu'%02lu''%03lu\n", minutes, seconds, millis);
+				}
 			}
-
-			igtOffset_.val += levelTime.time();
-			setGameTimeForce(igtOffset_.time());
-			ls_.split();
-
-			if (LiveSplit::TimerPhase::ENDED == ls_.currentTimerPhase())
+			else
 			{
-				uint64_t millis = igtOffset_.val % 1000;
-				uint64_t totalSeconds = igtOffset_.val / 1000;
-				uint64_t seconds = totalSeconds % 60;
-				uint64_t totalMinutes = totalSeconds / 60;
-				uint64_t minutes = totalMinutes;
-				printf("%lu'%lu''%lu\n", minutes, seconds, millis);
+				printf("Reset: %.3f ~ %.3f\n", levelTime.checks.time(), levelTime.now.time());
+				ls_.reset();
+				if (0 == splitIndex)
+					ls_.start();
+
+				igtOffset_ = {};
 			}
 		}
 		else
