@@ -537,7 +537,7 @@ void Driver::correlate(const GameState& curr)
 
 	if (!prev_.inLevel && curr.inLevel)
 	{
-		if (ls_.splitIndex() < 0)
+		if (ls_.splitIndex() <= 0)
 		{
 			printf("IGT offsets is reset\n");
 			igtOffset_ = {};
